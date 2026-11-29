@@ -37,48 +37,63 @@ export default function PLOutputFrame({ imageUrl, result }: PLOutputFrameProps) 
 
     const img = new Image()
     img.onload = () => {
-      const maxW = container.clientWidth
-      const scale = maxW / img.naturalWidth
-      const displayH = img.naturalHeight * scale
+      // Render at full native image resolution so the output is as crisp as the original
+      const fullW = img.naturalWidth
+      const fullH = img.naturalHeight
+      const displayW = container.clientWidth || 640
+      const uiScale = fullW / displayW
 
-      canvas.width = maxW
-      canvas.height = displayH
+      canvas.width = fullW
+      canvas.height = fullH
 
-      // Draw original image
-      ctx.drawImage(img, 0, 0, maxW, displayH)
+      ctx.imageSmoothingEnabled = true
+      ctx.imageSmoothingQuality = 'high'
 
-      // Draw standard YOLO bounding boxes for each detection
+      // Draw full-resolution aligned & masked image
+      ctx.drawImage(img, 0, 0, fullW, fullH)
+
+      // Draw standard YOLO bounding boxes scaled to full resolution
+      ctx.strokeStyle = '#124BCF'
+      ctx.lineWidth = Math.max(1.5, 1.5 * uiScale)
+
       result.detections.forEach((det) => {
-        const boxW = (det.w || 0.04) * maxW
-        const boxH = (det.h || 0.04) * displayH
-        const x = det.cx * maxW - boxW / 2
-        const y = det.cy * displayH - boxH / 2
+        const boxW = (det.w || 0.04) * fullW
+        const boxH = (det.h || 0.04) * fullH
+        const x = det.cx * fullW - boxW / 2
+        const y = det.cy * fullH - boxH / 2
 
-        // Aquanubandh blue, thin 1.5px border, no fill
-        ctx.strokeStyle = '#124BCF'
-        ctx.lineWidth = 1.5
         ctx.strokeRect(x, y, boxW, boxH)
       })
 
-      // Total count badge (top-right)
+      // Total count badge (top-right) scaled to native image resolution
       const totalText = `${result.frameCount} PLs`
-      ctx.font = 'bold 13px Inter, sans-serif'
+      const fontSize = Math.round(13 * uiScale)
+      ctx.font = `bold ${fontSize}px Inter, sans-serif`
       const tw = ctx.measureText(totalText).width
+      const padX = 10 * uiScale
+      const badgeH = 28 * uiScale
+      const badgeW = tw + padX * 2
+      const badgeX = fullW - badgeW - 10 * uiScale
+      const badgeY = 10 * uiScale
+
       ctx.fillStyle = '#0891b2'
       ctx.beginPath()
-      ctx.roundRect(maxW - tw - 28, 10, tw + 20, 28, 6)
+      ctx.roundRect(badgeX, badgeY, badgeW, badgeH, 6 * uiScale)
       ctx.fill()
+
       ctx.fillStyle = '#ffffff'
       ctx.textAlign = 'right'
-      ctx.fillText(totalText, maxW - 18, 28)
+      ctx.textBaseline = 'middle'
+      ctx.fillText(totalText, badgeX + badgeW - padX, badgeY + badgeH / 2)
       ctx.textAlign = 'left'
+      ctx.textBaseline = 'alphabetic'
     }
     img.src = imageUrl
   }, [imageUrl, result])
 
   return (
-    <div ref={containerRef} className="relative rounded-2xl overflow-hidden shadow-lg border border-slate-200 dark:border-slate-700 animate-fade-in">
-      <canvas ref={canvasRef} className="w-full block" />
+    <div ref={containerRef} className="relative rounded-2xl overflow-hidden shadow-lg border border-slate-200 dark:border-slate-700 animate-fade-in bg-white">
+      <canvas ref={canvasRef} className="w-full h-auto block" />
     </div>
   )
 }

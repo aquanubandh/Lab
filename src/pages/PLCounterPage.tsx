@@ -2,7 +2,11 @@ import { useState, useRef, useCallback, useEffect } from 'react'
 import { ScanLine, RotateCcw } from 'lucide-react'
 import jsPDF from 'jspdf'
 import Header from '../components/Header'
-import ImageUploadZone from '../components/ImageUploadZone'
+import ImageUploadZone, {
+  DEFAULT_CIRCLE_CROP,
+  renderAlignedCircleCanvas,
+  type CircleCrop,
+} from '../components/ImageUploadZone'
 import PLOutputFrame from '../components/PLOutputFrame'
 import type { PLCountResult, PLDetection } from '../components/PLOutputFrame'
 import PLAssessmentCard from '../components/PLAssessmentCard'
@@ -31,6 +35,8 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
   const [pageState, setPageState] = useState<PageState>('idle')
   const [imageFile, setImageFile] = useState<File | null>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+  const [processedImageUrl, setProcessedImageUrl] = useState<string | null>(null)
+  const [circleCrop, setCircleCrop] = useState<CircleCrop>(DEFAULT_CIRCLE_CROP)
   const [result, setResult] = useState<PLCountResult | null>(null)
   const [processingMs, setProcessingMs] = useState(0)
   const [progress, setProgress] = useState(0)
@@ -44,6 +50,8 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
   const handleImageSelected = useCallback((file: File, url: string) => {
     setImageFile(file)
     setPreviewUrl(url)
+    setProcessedImageUrl(null)
+    setCircleCrop(DEFAULT_CIRCLE_CROP)
     setPageState('loaded')
     setResult(null)
     setProgress(0)
@@ -52,6 +60,8 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
   const handleClear = useCallback(() => {
     setImageFile(null)
     setPreviewUrl(null)
+    setProcessedImageUrl(null)
+    setCircleCrop(DEFAULT_CIRCLE_CROP)
     setPageState('idle')
     setResult(null)
     setProgress(0)
@@ -65,32 +75,42 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
     try {
       const img = new Image()
       img.src = previewUrl
-      await new Promise(r => {
-        img.onload = r
-        img.onerror = r
+      await new Promise((resolve, reject) => {
+        img.onload = resolve
+        img.onerror = reject
       })
 
-      const canvas = document.createElement('canvas')
-      canvas.width = img.naturalWidth
-      canvas.height = img.naturalHeight
-      const ctx = canvas.getContext('2d')
-      if (ctx) ctx.drawImage(img, 0, 0)
+      // Render the circularly aligned & white-masked image at full resolution
+      const alignedCanvas = renderAlignedCircleCanvas(img, circleCrop)
+      const alignedBlob = await new Promise<Blob | null>((resolve) =>
+        alignedCanvas.toBlob(resolve, 'image/png')
+      )
+      const alignedUrl = alignedBlob
+        ? URL.createObjectURL(alignedBlob)
+        : alignedCanvas.toDataURL('image/png')
 
       const startTime = performance.now()
-      
+
       await yoloEngine.init()
-      const onnxDetections = await yoloEngine.detect(canvas, (pct) => {
+      const onnxDetections = await yoloEngine.detect(alignedCanvas, (pct) => {
         setProgress(pct)
       })
-      
+
       const elapsed = performance.now() - startTime
 
-      const detections: PLDetection[] = onnxDetections.map(d => ({
+      // Keep only detections whose centers lie inside the aligned circle (radius = 0.5 around (0.5, 0.5))
+      const insideCircle = onnxDetections.filter((d) => {
+        const dx = d.cx - 0.5
+        const dy = d.cy - 0.5
+        return dx * dx + dy * dy <= 0.5 * 0.5
+      })
+
+      const detections: PLDetection[] = insideCircle.map((d) => ({
         cx: d.cx,
         cy: d.cy,
         w: d.w,
         h: d.h,
-        status: d.classId === 0 ? 'active' : 'weak'
+        status: d.classId === 0 ? 'active' : 'weak',
       }))
 
       const mockResult: PLCountResult = {
@@ -101,6 +121,7 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
         bagVolumeMl: BAG_VOLUME_ML,
       }
 
+      setProcessedImageUrl(alignedUrl)
       setProcessingMs(Math.round(elapsed))
       setResult(mockResult)
       setPageState('results')
@@ -187,7 +208,7 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
       ctx.fillText('For informational use only. Verify counts with certified hatchery protocols before stocking.', padding + 12, logicalH + padding * 2 - 12)
 
       // Convert to PDF – JPEG + FAST compression
-      const imgData = off.toDataURL('image/jpeg', 0.85)
+      const imgData = off.toDataURL('image/jpeg', 0.92)
       const pdf = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4', compress: true })
       const pdfW = pdf.internal.pageSize.getWidth()
       const pdfH = (off.height * pdfW) / off.width
@@ -250,6 +271,9 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
             onImageSelected={handleImageSelected}
             previewUrl={pageState === 'idle' ? null : previewUrl}
             onClear={handleClear}
+            crop={circleCrop}
+            onCropChange={setCircleCrop}
+            disabled={isProcessing}
           />
 
           {/* Run button / Progress bar */}
@@ -328,8 +352,8 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
               <div className="w-full h-64 rounded-2xl shimmer" />
             ) : (
               <>
-                {previewUrl && result && (
-                  <PLOutputFrame imageUrl={previewUrl} result={result} />
+                {(processedImageUrl || previewUrl) && result && (
+                  <PLOutputFrame imageUrl={processedImageUrl || previewUrl!} result={result} />
                 )}
                 {result && (
                   <PLAssessmentCard result={result} processingMs={processingMs} />

@@ -10,7 +10,7 @@ ort.env.wasm.wasmPaths = {
   'ort-wasm-simd.wasm': ortWasmSimdUrl
 }
 
-// Match Colab: conf=0.25, iou=0.45, imgsz=1024, max_det=2000
+// Match Colab: conf=0.35, iou=0.45, imgsz=1024, max_det=2000
 const CONF_THRESHOLD = 0.35
 const IOU_THRESHOLD  = 0.45
 const MODEL_SIZE     = 1024      // Must match ONNX export imgsz
