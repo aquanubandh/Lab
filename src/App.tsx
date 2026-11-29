@@ -1,7 +1,6 @@
 import { Routes, Route, useLocation } from 'react-router-dom'
 import { useEffect, useState } from 'react'
 import LandingPage from './pages/LandingPage.tsx'
-import AppPage from './pages/AppPage.tsx'
 import PLCounterPage from './pages/PLCounterPage.tsx'
 import { trackPageView } from './utils/analytics'
 
@@ -35,7 +34,6 @@ function App() {
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 transition-colors duration-300">
       <Routes>
         <Route path="/" element={<LandingPage dark={dark} setDark={setDark} />} />
-        <Route path="/disease-detector" element={<AppPage dark={dark} setDark={setDark} />} />
         <Route path="/pl-counter" element={<PLCounterPage dark={dark} setDark={setDark} />} />
       </Routes>
     </div>

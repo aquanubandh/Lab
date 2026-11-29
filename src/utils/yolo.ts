@@ -83,105 +83,161 @@ export class YoloEngine {
     )
   }
 
-  async detect(imageCanvas: HTMLCanvasElement): Promise<Detection[]> {
+  /**
+   * Runs 3x3 overlapping tiled inference across the full image canvas.
+   * Calls `onProgress(percent)` from 0 to 100 as each tile completes.
+   */
+  async detect(
+    imageCanvas: HTMLCanvasElement,
+    onProgress?: (percent: number) => void
+  ): Promise<Detection[]> {
     if (!this.session) throw new Error('YoloEngine not initialised – call init() first')
 
     const origW = imageCanvas.width
     const origH = imageCanvas.height
 
-    // ── 1. Letterbox: scale to MODEL_SIZE×MODEL_SIZE keeping aspect ratio ──
-    const fitScale = Math.min(MODEL_SIZE / origW, MODEL_SIZE / origH)
-    const scaledW  = Math.round(origW * fitScale)
-    const scaledH  = Math.round(origH * fitScale)
-    const padX     = Math.round((MODEL_SIZE - scaledW) / 2)
-    const padY     = Math.round((MODEL_SIZE - scaledH) / 2)
+    const GRID_SIZE     = 3    // 3x3 = 9 tiles
+    const TILE_OVERLAP  = 0.15 // 15% overlap between adjacent tiles
+    const IOS_THRESHOLD = 0.70 // Intersection-over-Smaller-Area to merge truncated border boxes
 
+    // Calculate uniform overlapping tile dimensions for a GRID_SIZE x GRID_SIZE grid
+    // Total span = tileSize * (1 + (GRID_SIZE - 1) * (1 - TILE_OVERLAP))
+    const spanFactor = 1 + (GRID_SIZE - 1) * (1 - TILE_OVERLAP)
+    const tileW = Math.min(origW, Math.round(origW / spanFactor))
+    const tileH = Math.min(origH, Math.round(origH / spanFactor))
+
+    const strideX = GRID_SIZE > 1 ? (origW - tileW) / (GRID_SIZE - 1) : 0
+    const strideY = GRID_SIZE > 1 ? (origH - tileH) / (GRID_SIZE - 1) : 0
+
+    // Reusable 1024x1024 letterbox canvas & tensor buffer across all 9 tiles
     const offCanvas = document.createElement('canvas')
     offCanvas.width  = MODEL_SIZE
     offCanvas.height = MODEL_SIZE
     const ctx = offCanvas.getContext('2d', { willReadFrequently: true })!
 
-    // Fill with Ultralytics standard grey (114, 114, 114)
-    ctx.fillStyle = 'rgb(114,114,114)'
-    ctx.fillRect(0, 0, MODEL_SIZE, MODEL_SIZE)
-    ctx.drawImage(imageCanvas, padX, padY, scaledW, scaledH)
-
-    // ── 2. Build NCHW Float32 tensor, normalised to [0, 1] ──
-    const imgData = ctx.getImageData(0, 0, MODEL_SIZE, MODEL_SIZE).data
     const nPixels = MODEL_SIZE * MODEL_SIZE
     const float32 = new Float32Array(3 * nPixels)
 
-    for (let i = 0; i < nPixels; i++) {
-      float32[i]              = imgData[i * 4]     / 255.0  // R
-      float32[nPixels + i]    = imgData[i * 4 + 1] / 255.0  // G
-      float32[2 * nPixels + i]= imgData[i * 4 + 2] / 255.0  // B
+    const totalTiles = GRID_SIZE * GRID_SIZE
+    const allTileDetections: RawBox[] = []
+
+    onProgress?.(4)
+    await new Promise(r => setTimeout(r, 0))
+
+    let completedTiles = 0
+
+    for (let row = 0; row < GRID_SIZE; row++) {
+      for (let col = 0; col < GRID_SIZE; col++) {
+        const tileX = col === GRID_SIZE - 1 ? origW - tileW : Math.round(col * strideX)
+        const tileY = row === GRID_SIZE - 1 ? origH - tileH : Math.round(row * strideY)
+
+        // ── 1. Letterbox current tile to MODEL_SIZE×MODEL_SIZE keeping aspect ratio ──
+        const fitScale = Math.min(MODEL_SIZE / tileW, MODEL_SIZE / tileH)
+        const scaledW  = Math.round(tileW * fitScale)
+        const scaledH  = Math.round(tileH * fitScale)
+        const padX     = Math.round((MODEL_SIZE - scaledW) / 2)
+        const padY     = Math.round((MODEL_SIZE - scaledH) / 2)
+
+        // Fill with Ultralytics standard grey (114, 114, 114)
+        ctx.fillStyle = 'rgb(114,114,114)'
+        ctx.fillRect(0, 0, MODEL_SIZE, MODEL_SIZE)
+        ctx.drawImage(
+          imageCanvas,
+          tileX, tileY, tileW, tileH,
+          padX, padY, scaledW, scaledH
+        )
+
+        // ── 2. Build NCHW Float32 tensor, normalised to [0, 1] ──
+        const imgData = ctx.getImageData(0, 0, MODEL_SIZE, MODEL_SIZE).data
+        for (let i = 0; i < nPixels; i++) {
+          float32[i]               = imgData[i * 4]     / 255.0  // R
+          float32[nPixels + i]     = imgData[i * 4 + 1] / 255.0  // G
+          float32[2 * nPixels + i] = imgData[i * 4 + 2] / 255.0  // B
+        }
+
+        const inputTensor = new ort.Tensor('float32', float32, [1, 3, MODEL_SIZE, MODEL_SIZE])
+        const feeds: Record<string, ort.Tensor> = {
+          [this.session.inputNames[0]]: inputTensor,
+        }
+
+        // ── 3. Run inference on this tile ──
+        const results    = await this.session.run(feeds)
+        const outputName = this.session.outputNames[0]
+        const output     = results[outputName]
+        const data       = output.data as Float32Array
+        const dims       = output.dims   // expected [1, 5, numAnchors]
+
+        // ── 4. Decode output: YOLOv8/26 format [1, (4+classes), anchors] ──
+        const numAnchors = dims[2]
+        const numRows    = dims[1]
+        const numClasses = numRows - 4
+
+        const tileRawBoxes: RawBox[] = []
+
+        for (let anchor = 0; anchor < numAnchors; anchor++) {
+          const cx = data[0 * numAnchors + anchor]
+          const cy = data[1 * numAnchors + anchor]
+          const bw = data[2 * numAnchors + anchor]
+          const bh = data[3 * numAnchors + anchor]
+
+          let maxConf  = 0
+          let maxClass = 0
+          for (let cls = 0; cls < numClasses; cls++) {
+            const conf = data[(4 + cls) * numAnchors + anchor]
+            if (conf > maxConf) { maxConf = conf; maxClass = cls }
+          }
+
+          if (maxConf >= CONF_THRESHOLD) {
+            tileRawBoxes.push({ box: [cx, cy, bw, bh], conf: maxConf, classId: maxClass })
+          }
+        }
+
+        // Per-tile NMS before projecting to global image coordinates
+        const tileKept = nms(tileRawBoxes, IOU_THRESHOLD, IOS_THRESHOLD)
+
+        // ── 5. Map tile letterbox coords → full original-image pixel coords ──
+        for (const { box, conf, classId } of tileKept) {
+          const [cx, cy, bw, bh] = box
+
+          const localCx = (cx - padX) / fitScale
+          const localCy = (cy - padY) / fitScale
+          const origBw  = bw / fitScale
+          const origBh  = bh / fitScale
+
+          // Ignore spurious detections whose centres fall outside the active tile area
+          if (localCx < 0 || localCx > tileW || localCy < 0 || localCy > tileH) {
+            continue
+          }
+
+          const globalCx = tileX + localCx
+          const globalCy = tileY + localCy
+
+          allTileDetections.push({
+            box: [globalCx, globalCy, origBw, origBh],
+            conf,
+            classId,
+          })
+        }
+
+        completedTiles++
+        const pct = Math.min(96, Math.round((completedTiles / totalTiles) * 95))
+        onProgress?.(pct)
+        // Yield briefly so the browser repaints the percentage progress bar smoothly
+        await new Promise(r => setTimeout(r, 0))
+      }
     }
 
-    const inputTensor = new ort.Tensor('float32', float32, [1, 3, MODEL_SIZE, MODEL_SIZE])
-    const feeds: Record<string, ort.Tensor> = {}
-    feeds[this.session.inputNames[0]] = inputTensor
+    console.log(`[YoloEngine] Total detections across ${totalTiles} tiles (pre-global NMS): ${allTileDetections.length}`)
 
-    // ── 3. Run inference ──
-    const results    = await this.session.run(feeds)
-    const outputName = this.session.outputNames[0]
-    const output     = results[outputName]
-    const data       = output.data as Float32Array
-    const dims       = output.dims   // expected [1, 5, numAnchors]
+    // ── 6. Global NMS across overlapping tile borders (IoU + IoS deduplication) ──
+    const globalKept = nms(allTileDetections, IOU_THRESHOLD, IOS_THRESHOLD)
 
-    console.log('[YoloEngine] Output dims:', dims)
+    console.log(`[YoloEngine] Final post-global-NMS detections: ${globalKept.length}`)
+    onProgress?.(100)
 
-    // ── 4. Decode output: YOLOv8/26 format [1, (4+classes), anchors] ──
-    const numAnchors = dims[2]   // e.g. 21504 for 1024px
-    const numRows    = dims[1]   // 4 bbox + numClasses
-    const numClasses = numRows - 4
-
-    const rawBoxes: { box: [number, number, number, number]; conf: number; classId: number }[] = []
-
-    for (let anchor = 0; anchor < numAnchors; anchor++) {
-      // Coordinates are in MODEL_SIZE pixel space (cx, cy, w, h)
-      const cx  = data[0 * numAnchors + anchor]
-      const cy  = data[1 * numAnchors + anchor]
-      const bw  = data[2 * numAnchors + anchor]
-      const bh  = data[3 * numAnchors + anchor]
-
-      let maxConf  = 0
-      let maxClass = 0
-      for (let cls = 0; cls < numClasses; cls++) {
-        const conf = data[(4 + cls) * numAnchors + anchor]
-        if (conf > maxConf) { maxConf = conf; maxClass = cls }
-      }
-
-      if (maxConf >= CONF_THRESHOLD) {
-        rawBoxes.push({ box: [cx, cy, bw, bh], conf: maxConf, classId: maxClass })
-      }
-    }
-
-    console.log(`[YoloEngine] Pre-NMS detections: ${rawBoxes.length}`)
-
-    // ── 5. NMS (class-agnostic, matching Ultralytics default) ──
-    rawBoxes.sort((a, b) => b.conf - a.conf)
-    const kept: typeof rawBoxes = []
-
-    for (const candidate of rawBoxes) {
-      let suppress = false
-      for (const s of kept) {
-        if (iou(candidate.box, s.box) > IOU_THRESHOLD) { suppress = true; break }
-      }
-      if (!suppress) kept.push(candidate)
-    }
-
-    console.log(`[YoloEngine] Post-NMS detections: ${kept.length}`)
-
-    // ── 6. Map letterbox coords → normalised original-image coords ──
-    return kept.map(({ box, conf, classId }) => {
-      const [cx, cy, bw, bh] = box
-
-      // Remove letterbox padding, then scale back to original dimensions
-      const origCx = (cx - padX) / fitScale
-      const origCy = (cy - padY) / fitScale
-      const origBw = bw / fitScale
-      const origBh = bh / fitScale
-
+    // ── 7. Normalise to [0, 1] relative to full original image dimensions ──
+    return globalKept.map(({ box, conf, classId }) => {
+      const [origCx, origCy, origBw, origBh] = box
       return {
         cx:         origCx / origW,
         cy:         origCy / origH,
@@ -194,8 +250,41 @@ export class YoloEngine {
   }
 }
 
-// ── IoU helper (boxes in [cx, cy, w, h] format, MODEL_SIZE pixel space) ──
-function iou(a: [number, number, number, number], b: [number, number, number, number]): number {
+interface RawBox {
+  // Coordinates in pixel space: [cx, cy, w, h]
+  box: [number, number, number, number]
+  conf: number
+  classId: number
+}
+
+/**
+ * Class-agnostic NMS using both IoU and IoS (Intersection over Smaller box area)
+ * so partial boxes truncated at a tile boundary are merged into full boxes from the overlapping tile.
+ */
+function nms(boxes: RawBox[], iouThreshold: number, iosThreshold: number): RawBox[] {
+  const sorted = [...boxes].sort((a, b) => b.conf - a.conf)
+  const kept: RawBox[] = []
+
+  for (const candidate of sorted) {
+    let suppress = false
+    for (const s of kept) {
+      const { iouVal, iosVal } = boxOverlap(candidate.box, s.box)
+      if (iouVal > iouThreshold || iosVal > iosThreshold) {
+        suppress = true
+        break
+      }
+    }
+    if (!suppress) kept.push(candidate)
+  }
+
+  return kept
+}
+
+// ── Overlap helper (boxes in [cx, cy, w, h] format) ──
+function boxOverlap(
+  a: [number, number, number, number],
+  b: [number, number, number, number]
+): { iouVal: number; iosVal: number } {
   const ax1 = a[0] - a[2] / 2, ay1 = a[1] - a[3] / 2
   const ax2 = a[0] + a[2] / 2, ay2 = a[1] + a[3] / 2
   const bx1 = b[0] - b[2] / 2, by1 = b[1] - b[3] / 2
@@ -204,11 +293,17 @@ function iou(a: [number, number, number, number], b: [number, number, number, nu
   const interW = Math.max(0, Math.min(ax2, bx2) - Math.max(ax1, bx1))
   const interH = Math.max(0, Math.min(ay2, by2) - Math.max(ay1, by1))
   const inter  = interW * interH
-  if (inter === 0) return 0
+  if (inter === 0) return { iouVal: 0, iosVal: 0 }
 
   const aArea = a[2] * a[3]
   const bArea = b[2] * b[3]
-  return inter / (aArea + bArea - inter)
+  const union = aArea + bArea - inter
+  const minArea = Math.min(aArea, bArea)
+
+  return {
+    iouVal: union > 0 ? inter / union : 0,
+    iosVal: minArea > 0 ? inter / minArea : 0,
+  }
 }
 
 /** Singleton – import and call .init() once, then .detect() per frame. */

@@ -33,6 +33,7 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [result, setResult] = useState<PLCountResult | null>(null)
   const [processingMs, setProcessingMs] = useState(0)
+  const [progress, setProgress] = useState(0)
   const resultsRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -45,6 +46,7 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
     setPreviewUrl(url)
     setPageState('loaded')
     setResult(null)
+    setProgress(0)
   }, [])
 
   const handleClear = useCallback(() => {
@@ -52,10 +54,12 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
     setPreviewUrl(null)
     setPageState('idle')
     setResult(null)
+    setProgress(0)
   }, [])
 
   const handleRunCount = async () => {
     if (!imageFile || !previewUrl) return
+    setProgress(0)
     setPageState('processing')
 
     try {
@@ -75,7 +79,9 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
       const startTime = performance.now()
       
       await yoloEngine.init()
-      const onnxDetections = await yoloEngine.detect(canvas)
+      const onnxDetections = await yoloEngine.detect(canvas, (pct) => {
+        setProgress(pct)
+      })
       
       const elapsed = performance.now() - startTime
 
@@ -111,6 +117,7 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
       console.error(e)
       alert("AI processing failed: " + (e.message || String(e)))
       setPageState('loaded')
+      setProgress(0)
     }
   }
 
@@ -123,7 +130,7 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
 
       const diagCanvas = el.querySelector('canvas') as HTMLCanvasElement | null
 
-      // ── Same setup as disease detector PDF ──
+      // ── PDF report canvas setup ──
       const scale    = 3          // 3× for crisp text
       const logicalW = 800
       const padding  = 24
@@ -160,7 +167,7 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
       ctx.fillText(`Generated: ${new Date().toLocaleString()}`, padding + 12, padding + 76)
       ctx.fillText(`Engine: YOLOv26s  |  Processed in ${processingMs}ms`, padding + 12, padding + 96)
 
-      // Diagnostic canvas image
+      // Output canvas image
       const imgTop = padding + 112
       if (diagCanvas && diagCanvas.width > 0) {
         ctx.drawImage(diagCanvas, padding, imgTop, logicalW, canvasH)
@@ -179,7 +186,7 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
       ctx.font = '11px Inter, system-ui, sans-serif'
       ctx.fillText('For informational use only. Verify counts with certified hatchery protocols before stocking.', padding + 12, logicalH + padding * 2 - 12)
 
-      // Convert to PDF – JPEG + FAST compression (same as disease detector)
+      // Convert to PDF – JPEG + FAST compression
       const imgData = off.toDataURL('image/jpeg', 0.85)
       const pdf = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4', compress: true })
       const pdfW = pdf.internal.pageSize.getWidth()
@@ -245,38 +252,54 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
             onClear={handleClear}
           />
 
-          {/* Run button */}
-          <button
-            onClick={handleRunCount}
-            disabled={!canRun || isProcessing}
-            className={`
-              w-full py-4 rounded-2xl font-bold text-base relative overflow-hidden
-              transition-all duration-200 active:scale-[0.98]
-              ${canRun && !isProcessing
-                ? 'text-white shadow-lg hover:opacity-95'
-                : 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-600 cursor-not-allowed'
-              }
-            `}
-            style={canRun && !isProcessing ? {
-              background: 'linear-gradient(135deg, #06b6d4 0%, #10b981 100%)',
-              boxShadow: '0 0 20px rgba(6,182,212,0.35)',
-            } : {}}
-          >
-            {isProcessing ? (
-              <span className="flex items-center justify-center gap-3">
-                <svg className="animate-spin h-5 w-5 text-white" viewBox="0 0 24 24" fill="none">
-                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                </svg>
-                Counting PLs with AI...
-              </span>
-            ) : (
+          {/* Run button / Progress bar */}
+          {isProcessing ? (
+            <div className="space-y-2.5 p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/60">
+              <div className="flex items-center justify-between text-sm">
+                <span className="flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-200">
+                  <svg className="animate-spin h-4 w-4 text-cyan-500" viewBox="0 0 24 24" fill="none">
+                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                  </svg>
+                  Counting PLs with AI...
+                </span>
+                <span className="font-extrabold tabular-nums text-cyan-600 dark:text-cyan-400">
+                  {progress}%
+                </span>
+              </div>
+              <div className="w-full h-3 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                <div
+                  className="h-full rounded-full transition-all duration-300 ease-out"
+                  style={{
+                    width: `${progress}%`,
+                    background: 'linear-gradient(90deg, #06b6d4 0%, #10b981 100%)',
+                  }}
+                />
+              </div>
+            </div>
+          ) : (
+            <button
+              onClick={handleRunCount}
+              disabled={!canRun}
+              className={`
+                w-full py-4 rounded-2xl font-bold text-base relative overflow-hidden
+                transition-all duration-200 active:scale-[0.98]
+                ${canRun
+                  ? 'text-white shadow-lg hover:opacity-95'
+                  : 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-600 cursor-not-allowed'
+                }
+              `}
+              style={canRun ? {
+                background: 'linear-gradient(135deg, #06b6d4 0%, #10b981 100%)',
+                boxShadow: '0 0 20px rgba(6,182,212,0.35)',
+              } : {}}
+            >
               <span className="flex items-center justify-center gap-2.5">
                 <ScanLine size={19} />
                 Run PL Count
               </span>
-            )}
-          </button>
+            </button>
+          )}
         </div>
 
         {/* Lower container - Results */}
@@ -302,16 +325,7 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
             </div>
 
             {pageState === 'processing' ? (
-              <div className="space-y-4">
-                <div className="w-full h-56 rounded-2xl shimmer" />
-                <div className="grid grid-cols-3 gap-3">
-                  <div className="h-24 rounded-2xl shimmer" />
-                  <div className="h-24 rounded-2xl shimmer" />
-                  <div className="h-24 rounded-2xl shimmer" />
-                </div>
-                <div className="h-28 rounded-2xl shimmer" />
-                <div className="h-10 rounded-xl shimmer" />
-              </div>
+              <div className="w-full h-64 rounded-2xl shimmer" />
             ) : (
               <>
                 {previewUrl && result && (
@@ -333,4 +347,3 @@ export default function PLCounterPage({ dark, setDark }: PLCounterPageProps) {
     </div>
   )
 }
-
